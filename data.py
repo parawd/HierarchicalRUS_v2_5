@@ -7,6 +7,7 @@ load_dataset() 返回训练、验证、测试集及模型所需的特征维度�
 from __future__ import annotations
 
 import argparse
+import io
 import pickle
 import re
 import tarfile
@@ -17,7 +18,17 @@ from typing import Sequence
 import numpy as np
 
 
+_EXTRA_MAT = {
+    "100leaves": ("100Leaves.mat", "100leaves.mat", "100LeavesPlant.mat"),
+    "aloi100": ("ALOI100.mat", "aloi100.mat", "Aloi100.mat"),
+    "outdoorscene": ("OutdoorScene.mat", "outdoorscene.mat", "Outdoor_Scene.mat"),
+    "landuse21": ("LandUse_21.mat", "LandUse21.mat", "landuse_21.mat", "landuse21.mat"),
+}
+_CIFAR_TRAIN = tuple(f"data_batch_{i}.mat" for i in range(1, 6))
+_CIFAR_TEST = "test_batch.mat"
 _FILENAMES = {
+    **_EXTRA_MAT,
+    "cifar10": ("cifar-10-matlab.tar.gz",),
     "hmdb": ("HMDB.mat", "hmdb.mat", "HMDB51.mat", "hmdb51.mat"),
     "animal": ("Animal.mat", "animal.mat"),
     "caltech101": ("Caltech101.mat", "caltech101.mat"),
@@ -41,11 +52,15 @@ _FILENAMES = {
 }
 DATASETS = (*_FILENAMES, "har", "mfeat")
 _DATASET_ALIASES = {
+    "cifar-10": "cifar10", "cifar-10-matlab": "cifar10", "cifar-10-matlab.tar.gz": "cifar10",
+    "100-leaves": "100leaves", "aloi-100": "aloi100", "outdoor-scene": "outdoorscene",
+    "landuse-21": "landuse21",
     "hmdb51": "hmdb", "hmdb-51": "hmdb",
     "caltech-256": "caltech256", "espgame": "esp-game",
     "nuswide": "nus-wide", "mir-flickr": "mirflickr",
 }
 _MFEAT_WIDTHS = {"fac": 216, "fou": 76, "kar": 64, "mor": 6, "pix": 240, "zer": 47}
+_NUMBERED_VIEW = r"(x|view|fea|feature|data)_?\d+"
 _MAT_LABELS = ("gt", "y", "gnd", "labels", "label", "truth", "truelabel")
 _SENTIMENT_VIEWS = {
     "text": ("text", "language", "linguistic"),
@@ -119,6 +134,16 @@ class DatasetBundle:
 
 def _resolve_path(name: str, path: str | Path | None, data_root: str | Path) -> Path:
     root = Path(data_root if path is None else path).expanduser()
+    if name == "cifar10":
+        if root.is_file():
+            return root
+        for folder in (root, root / "cifar10", root / "cifar-10-matlab", root / "cifar-10-batches-mat"):
+            archive = folder / _FILENAMES[name][0]
+            if archive.is_file():
+                return archive
+            if (folder / _CIFAR_TRAIN[0]).is_file():
+                return folder
+        raise FileNotFoundError(f"在 {root} 中找不到 cifar-10-matlab.tar.gz 或 MATLAB 批次目录。")
     if name == "har":
         candidates = (root, root / "HAR", root / "UCI HAR Dataset")
         for folder in (*candidates, root / "HAR" / "UCI HAR Dataset"):
@@ -230,6 +255,65 @@ def _split_features(full: DataSplit, val_ratio: float, test_ratio: float, seed: 
     return splits
 
 
+def _cifar_batches(path: Path):
+    """单次顺序读取归档，忽略元数据和目录前缀，不向磁盘解压。"""
+    names = (*_CIFAR_TRAIN, _CIFAR_TEST)
+    if path.is_dir():
+        for name in names:
+            yield name, (path / name).read_bytes()
+        return
+    seen = set()
+    with tarfile.open(path, "r|gz") as archive:
+        for entry in archive:
+            name = Path(entry.name).name
+            if name not in names or not entry.isfile():
+                continue
+            if name in seen:
+                raise ValueError(f"CIFAR-10 批次重复：{name}")
+            seen.add(name)
+            with archive.extractfile(entry) as stream:
+                yield name, stream.read()
+    missing = set(names) - seen
+    if missing:
+        raise ValueError(f"CIFAR-10 缺少批次：{sorted(missing)}")
+
+
+def _load_cifar10(path, modalities, val_ratio, seed):
+    """官方 MATLAB 格式每行按 R、G、B 顺序存放三个 32×32 通道。"""
+    from scipy.io import loadmat
+
+    channels = ("red", "green", "blue")
+    names = _select_views(modalities, channels)
+    batches = {}
+    for name, raw in _cifar_batches(path):
+        fields = loadmat(io.BytesIO(raw), variable_names=["data", "labels"])
+        if "data" not in fields or "labels" not in fields:
+            raise ValueError(f"{name} 需要 data 和 labels 字段")
+        labels = _labels(fields["labels"], name)
+        if not np.isin(labels, np.arange(10)).all():
+            raise ValueError(f"{name} 的 CIFAR-10 标签必须为 0 到 9 的整数")
+        pixels = _numeric_array(fields["data"], name)
+        if pixels.shape == (3072, len(labels)) and len(labels) != 3072:
+            pixels = pixels.T
+        if pixels.shape != (len(labels), 3072):
+            raise ValueError(f"{name} 应为 [{len(labels)}, 3072]，实际为 {pixels.shape}")
+        if pixels.dtype != np.uint8:
+            if not np.isfinite(pixels).all() or pixels.min() < 0 or pixels.max() > 255:
+                raise ValueError(f"{name} 的像素应在 [0,255] 内")
+        batches[name] = (pixels, labels)
+
+    def combine(files):
+        labels = np.concatenate([batches[f][1] for f in files])
+        pixels = np.concatenate([batches[f][0] for f in files]).reshape(len(labels), 3, 1024)
+        return DataSplit(tuple(pixels[:, channels.index(key)] for key in names), labels)
+
+    splits = _stratified_split(combine(_CIFAR_TRAIN), val_ratio, 0.0, seed)
+    splits["test"] = combine([_CIFAR_TEST])
+    for split in splits.values():
+        split.views = tuple(view.astype(np.float32) for view in split.views)
+    return splits, names
+
+
 def _read_mat(path: Path) -> dict:
     from scipy.io import loadmat
 
@@ -274,7 +358,7 @@ def _mat_partition(
         if np.any(labels != np.floor(labels)):
             raise ValueError(f"{label_key} 必须包含整数类别标签。")
     numbered = sorted(
-        (key for key in data if re.fullmatch(r"(x|view|fea|feature)_?\d+", key)),
+        (key for key in data if re.fullmatch(_NUMBERED_VIEW, key)),
         key=lambda key: int(re.search(r"\d+$", key)[0]),
     )
     if len(numbered) >= 2:
@@ -302,7 +386,7 @@ def _mat_partition(
     return labels, views
 
 
-def _hmdb_label_vector(raw, key):
+def _multiview_label_vector(raw, key):
     """单标签向量或每个样本恰好有一个正类的 one-hot 矩阵。"""
     from scipy.sparse import issparse
 
@@ -313,20 +397,20 @@ def _hmdb_label_vector(raw, key):
         if all(np.asarray(part).size == 1 for part in parts):
             y = np.array([np.asarray(part).item() for part in parts])
         else:
-            labels = [_hmdb_label_vector(part, key) for part in parts]
+            labels = [_multiview_label_vector(part, key) for part in parts]
             if not labels or any(not np.array_equal(v, labels[0]) for v in labels[1:]):
-                raise ValueError("HMDB 各视图的标签不一致，请检查样本对齐。")
+                raise ValueError("MAT 各视图的标签不一致，请检查样本对齐。")
             return labels[0]
     if y.ndim == 2 and min(y.shape) > 1:
         axes = [axis for axis in (0, 1) if np.all(y.sum(axis=axis) == 1)]
         if not np.isin(y, (0, 1)).all() or len(axes) != 1:
-            raise ValueError(f"HMDB 标签 {key} {y.shape} 不是明确的单标签 one-hot 矩阵。")
+            raise ValueError(f"MAT 标签 {key} {y.shape} 不是明确的单标签 one-hot 矩阵。")
         return y.argmax(axis=axes[0])
     return _labels(y, key)
 
 
-def _hmdb_fields(data, label_keys, view_keys):
-    """仅对 HMDB 规范化常见的 train_X、X_train、trainX 等命名。"""
+def _multiview_fields(data, label_keys, view_keys):
+    """规范化常见的 train_X、X_train、trainX 等命名。"""
     aliases = [alias for names in _SPLITS.values() for alias in names]
     fields = {}
     for key, value in data.items():
@@ -343,37 +427,51 @@ def _hmdb_fields(data, label_keys, view_keys):
                 key = f"{rest}_{alias}"
                 break
         if key in fields:
-            raise ValueError(f"HMDB 存在重复字段 {key}。")
+            raise ValueError(f"MAT 存在重复字段 {key}。")
         fields[key] = value
     return fields
 
 
-def _hmdb_partition(data, label_keys, sample_axis, view_keys):
-    key = _field(data, label_keys, "HMDB 单标签")
-    labels = _hmdb_label_vector(data[key], key)
-    if not view_keys and not any(re.fullmatch(r"(x|view|fea|feature)_?\d+", k) for k in data):
+def _multiview_partition(data, label_keys, sample_axis, view_keys, dataset_name):
+    key = _field(data, label_keys, "MAT 单标签")
+    labels = _multiview_label_vector(data[key], key)
+    numbered = any(re.fullmatch(_NUMBERED_VIEW, k) for k in data)
+    if not view_keys and not numbered:
         if not any(k in data for k in ("x", "fea", "view", "views", "features", "data", "xcell")):
-            for pair in (("rgb", "flow"), ("appearance", "motion"), ("video", "audio"), ("hog", "hof")):
+            for pair in (("margin", "shape", "texture"), ("rgb", "flow"), ("appearance", "motion"),
+                         ("video", "audio"), ("hog", "hof")):
                 if all(k in data for k in pair):
                     view_keys = pair
                     break
     if view_keys:
         if len(set(view_keys)) != len(view_keys) or set(view_keys).intersection(label_keys):
-            raise ValueError("HMDB 视图字段不能重复或包含标签。")
+            raise ValueError("MAT 视图字段不能重复或包含标签。")
         missing = set(view_keys).difference(data)
         if missing:
-            raise ValueError(f"HMDB 缺少特征字段 {sorted(missing)}。")
+            raise ValueError(f"MAT 缺少特征字段 {sorted(missing)}。")
         if len(view_keys) == 1:
             fields = {"x": data[view_keys[0]]}
         else:
             fields = {f"x{i}": data[k] for i, k in enumerate(view_keys, 1)}
     else:
         fields = dict(data)
+    # 100Leaves 的三组原始描述符也可能合并为一个 192 维矩阵。
+    if dataset_name == "100leaves" and not numbered:
+        for name in ("x", "fea", "view", "views", "features", "data", "xcell"):
+            if name not in fields:
+                continue
+            matrix = fields[name]
+            if matrix.dtype != object and matrix.ndim == 2 and 192 in matrix.shape:
+                transposed = sample_axis == "cols" or (sample_axis == "auto" and matrix.shape[0] != len(labels))
+                axis = 0 if transposed else 1
+                if matrix.shape[axis] == 192 and matrix.shape[1 - axis] == len(labels):
+                    fields = {f"x{i}": part for i, part in enumerate(np.split(matrix, 3, axis=axis), 1)}
+            break
     fields[key] = labels
     return _mat_partition(fields, label_keys, sample_axis)
 
 
-def _hmdb_index_splits(data, full, val_ratio, seed):
+def _multiview_index_splits(data, full, val_ratio, seed):
     """保留 MAT 文件中的单套划分，检查掩码和下标，拒绝有歧义或交叠的划分。"""
     raw = {}
     for split, aliases in _SPLITS.items():
@@ -382,27 +480,27 @@ def _hmdb_index_splits(data, full, val_ratio, seed):
                 for key in (alias + suffix, alias + "_" + suffix, suffix + "_" + alias):
                     if key in data:
                         if split in raw:
-                            raise ValueError(f"HMDB 存在多套 {split} 下标。")
+                            raise ValueError(f"MAT 存在多套 {split} 下标。")
                         raw[split] = _labels(data[key], key)
     if not raw:
         return None
     if not {"train", "test"} <= raw.keys():
-        raise ValueError("HMDB 必须同时提供 train 和 test 索引。")
+        raise ValueError("MAT 必须同时提供 train 和 test 索引。")
     n = len(full)
     if all(v.size == n and np.isin(v, (0, 1)).all() for v in raw.values()):
         idx = {k: np.flatnonzero(v) for k, v in raw.items()}
     else:
         values = np.concatenate(list(raw.values()))
         if not np.all(values == np.floor(values)) or values.min() < 0 or values.max() > n:
-            raise ValueError("HMDB 划分下标不是有效的整数索引。")
+            raise ValueError("MAT 划分下标不是有效的整数索引。")
         if values.min() != 0 and values.max() != n:
-            raise ValueError("无法判断 HMDB 下标从 0 还是 1 开始，请将其转为长度 N 的布尔掩码。")
+            raise ValueError("无法判断 MAT 下标从 0 还是 1 开始，请将其转为长度 N 的布尔掩码。")
         offset = 0 if values.min() == 0 else 1
         idx = {k: v.astype(np.int64) - offset for k, v in raw.items()}
     all_idx = np.concatenate(list(idx.values()))
     if (any(not len(v) for v in idx.values()) or (all_idx >= n).any()
             or len(np.unique(all_idx)) != len(all_idx)):
-        raise ValueError("HMDB 索引有空集、重复、越界或训练/验证/测试集重叠。")
+        raise ValueError("MAT 索引有空集、重复、越界或训练/验证/测试集重叠。")
     splits = {key: full.subset(v) for key, v in idx.items()}
     if "val" not in splits:
         splits.update(_split_features(splits["train"], val_ratio, 0.0, seed))
@@ -410,7 +508,7 @@ def _hmdb_index_splits(data, full, val_ratio, seed):
 
 
 def _load_features(path, modalities, label_key, mat_sample_axis, val_ratio, test_ratio, seed,
-                   *, multilabel, hmdb=False, hmdb_view_keys=None):
+                   *, multilabel, dataset_name, mat_view_keys=None):
     if path.suffix.lower() == ".npz":
         # 论文代码导出的视图以 view_0、view_1 等键保存，无需 pickle。
         with np.load(path, allow_pickle=False) as archive:
@@ -423,20 +521,25 @@ def _load_features(path, modalities, label_key, mat_sample_axis, val_ratio, test
     else:
         data = _read_mat(path)
     label_keys = (label_key.lower(),) if label_key else _MAT_LABELS
-    if hmdb:
+    flexible = dataset_name == "hmdb" or dataset_name in _EXTRA_MAT or (bool(mat_view_keys) and not multilabel)
+    if flexible:
         if not label_key:
-            label_keys = (*label_keys, "class", "classes", "target", "targets", "groundtruth", "true_label")
-        view_keys = tuple(k.lower() for k in hmdb_view_keys or ())
-        data = _hmdb_fields(data, label_keys, view_keys)
+            label_keys = (*label_keys, "class", "classes", "target", "targets", "groundtruth",
+                          "true_label", "ground_truth", "truelabels", "gt_label")
+        view_keys = tuple(k.lower() for k in mat_view_keys or ())
+        data = _multiview_fields(data, label_keys, view_keys)
 
     def parse_partition(fields):
-        if not hmdb:
+        if not flexible:
             return _mat_partition(fields, label_keys, mat_sample_axis, multilabel=multilabel)
         try:
-            return _hmdb_partition(fields, label_keys, mat_sample_axis, view_keys)
+            return _multiview_partition(fields, label_keys, mat_sample_axis, view_keys, dataset_name)
         except ValueError as exc:
             info = ", ".join(f"{k}={v.shape}" for k, v in fields.items())
-            raise ValueError(f"无法解析 {path.name}，字段及维度 {info}。{exc}") from exc
+            raise ValueError(
+                f"无法解析 {path.name}，字段及维度 {info}。{exc} "
+                "可通过 --mat-view-keys 和 --label-key 指定特征与标签字段。"
+            ) from exc
 
     groups = {}
     for split, aliases in _SPLITS.items():
@@ -457,16 +560,16 @@ def _load_features(path, modalities, label_key, mat_sample_axis, val_ratio, test
     train = DataSplit(tuple(views[name] for name in names), labels)
 
     if not groups:
-        if hmdb:
-            preset = _hmdb_index_splits(data, train, val_ratio, seed)
+        if flexible:
+            preset = _multiview_index_splits(data, train, val_ratio, seed)
             if preset is not None:
-                print("[HMDB] 按文件提供的索引划分数据。")
+                print("[MAT] 按文件提供的索引划分数据。")
                 return preset, names
-            print(f"[HMDB] 使用随机分层划分，验证比例 {val_ratio:g}，测试比例 {test_ratio:g}，seed={seed}")
+            print(f"[MAT] 使用随机分层划分，验证比例 {val_ratio:g}，测试比例 {test_ratio:g}，seed={seed}")
         return _split_features(train, val_ratio, test_ratio, seed), names
 
-    if hmdb:
-        print("[HMDB] 使用文件中的训练集和测试集。" + ("沿用给定验证集。" if "val" in groups else "从训练集划出验证集。"))
+    if flexible:
+        print("[MAT] 使用文件中的训练集和测试集。" + ("沿用给定验证集。" if "val" in groups else "从训练集划出验证集。"))
 
     splits = {"train": train}
     for split, group in groups.items():
@@ -726,18 +829,22 @@ def load_dataset(
     sentiment_offset: float = 0.0,
     trust_pickle: bool = False,
     hmdb_view_keys: Sequence[str] | None = None,
+    mat_view_keys: Sequence[str] | None = None,
 ) -> DatasetBundle:
     """加载一个支持的数据集。
 
     MAT/NPZ 默认读取全部视图，可通过 modalities=("view1", "view2") 指定。
     无预设划分时，单标签按类别划分，多标签按样本划分。MAT 已有独立测试集时，
     缺少的验证集从原训练集划分。HAR 保留官方测试集，优先按参与者划分验证集。
+    CIFAR-10 将 RGB 通道作为三个视图，官方测试批次独立保留。
     MOSI/MOSEI 使用文件已有划分和预提取特征，二分类默认过滤零分样本，
     可设 zero_policy="nonnegative" 保留。
     """
     name = dataset_name(name)
     if name not in DATASETS:
         raise ValueError(f"未知数据集 {name}，可用数据集为 {DATASETS}。")
+    if mat_view_keys and hmdb_view_keys:
+        raise ValueError("请只指定 mat_view_keys 或 hmdb_view_keys 其中之一。")
     source = _resolve_path(name, path, data_root)
     if name in ("mosi", "mosei"):
         if task not in (2, 7) or zero_policy not in ("drop", "nonnegative"):
@@ -746,6 +853,11 @@ def load_dataset(
             name, source, modalities, task, zero_policy, label_key, sentiment_offset, trust_pickle,
         )
         class_values = np.arange(task)
+    elif name == "cifar10":
+        if not 0 < val_ratio < 1:
+            raise ValueError("CIFAR-10 的 val_ratio 必须在 0 和 1 之间。")
+        splits, names = _load_cifar10(source, modalities, val_ratio, seed)
+        class_values = np.arange(10)
     elif name == "har":
         if not 0 < val_ratio < 1:
             raise ValueError("HAR 的 val_ratio 必须在 0 和 1 之间。")
@@ -761,7 +873,8 @@ def load_dataset(
                 raise ValueError("mat_sample_axis 应为 auto、rows 或 cols。")
             splits, names = _load_features(
                 source, modalities, label_key, mat_sample_axis, val_ratio, test_ratio, seed,
-                multilabel=name == "mirflickr", hmdb=name == "hmdb", hmdb_view_keys=hmdb_view_keys,
+                multilabel=name == "mirflickr", dataset_name=name,
+                mat_view_keys=mat_view_keys or hmdb_view_keys,
             )
         class_values = None
     classes = _prepare(splits, class_values, standardize)
@@ -774,14 +887,15 @@ def load_dataset(
 
 def add_dataset_arguments(parser) -> None:
     parser.add_argument("--dataset", required=True, type=dataset_name, choices=DATASETS)
-    parser.add_argument("--data", dest="path", type=Path, help="数据文件或 HAR/mfeat 目录")
+    parser.add_argument("--data", dest="path", type=Path, help="数据文件、CIFAR-10 压缩包或数据目录")
     parser.add_argument("--data-root", type=Path, default=Path(__file__).resolve().parent / "datasets")
     parser.add_argument("--modalities", nargs="+")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--test-ratio", type=float, default=0.2)
     parser.add_argument("--label-key")
-    parser.add_argument("--hmdb-view-keys", nargs="+", help="HMDB 特征字段，指定一个 cell 名或多个矩阵名")
+    parser.add_argument("--mat-view-keys", "--hmdb-view-keys", dest="hmdb_view_keys", nargs="+",
+                        help="HMDB 和新增 MAT 数据集的特征字段，指定一个 cell 名或多个矩阵名")
     parser.add_argument("--mat-sample-axis", choices=("auto", "rows", "cols"), default="auto")
     parser.add_argument("--no-standardize", dest="standardize", action="store_false")
     parser.add_argument("--task", type=int, choices=(2, 7), default=2)

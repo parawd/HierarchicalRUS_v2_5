@@ -358,6 +358,13 @@ DATASET_CONFIGS = {
 # HMDB 使用与其他多视图视觉特征相同的初始配置，维度和类别数由数据读取器推断。
 DATASET_CONFIGS["hmdb"] = DATASET_CONFIGS["caltech101"].copy()
 
+DATASET_CONFIGS["cifar10"] = DATASET_CONFIGS["har"].copy()
+DATASET_CONFIGS["100leaves"] = DATASET_CONFIGS["mfeat"].copy()
+DATASET_CONFIGS["aloi100"] = DATASET_CONFIGS["caltech101"].copy()
+DATASET_CONFIGS["outdoorscene"] = DATASET_CONFIGS["scene15"].copy()
+DEFAULT_DATASETS = tuple(DATASET_CONFIGS)
+DATASET_CONFIGS["landuse21"] = DATASET_CONFIGS["scene15"].copy()
+
 COMMON_ARGS = [
     "--lambda-r-con",
     "0.1",
@@ -401,16 +408,16 @@ def main():
         "--datasets",
         nargs="+",
         type=dataset_name,
-        default=list(DATASET_CONFIGS.keys()),
+        default=DEFAULT_DATASETS,
         choices=list(DATASET_CONFIGS.keys()),
-        help="要运行的单标签数据集列表，默认全部 15 个",
+        help="要运行的单标签数据集列表，默认运行 19 个，LandUse_21 可另选",
     )
     parser.add_argument("--seeds", type=int, nargs="+", default=[42])
     parser.add_argument("--data-root", default=DATA_ROOT)
     parser.add_argument("--hmdb-view-keys", nargs="+", help="HMDB 的一个 cell 字段或多个特征矩阵字段")
     parser.add_argument("--hmdb-label-key", help="HMDB 自定义标签字段")
     parser.add_argument("--hmdb-sample-axis", choices=("rows", "cols", "auto"), default="auto")
-    parser.add_argument("--out-root", type=Path, default=Path("runs/ablation_hier_v2_5_all15_s42"))
+    parser.add_argument("--out-root", type=Path, default=Path("runs/ablation_hier_v2_5_all19_s42"))
     parser.add_argument("--r-supcon-mode", choices=("A", "B", "C"), default="B")
     parser.add_argument("--r-queue-size", type=int, default=1024)
     parser.add_argument("--max-gamma", type=float, default=1.0)

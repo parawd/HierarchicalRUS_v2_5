@@ -403,7 +403,7 @@ class Checks(unittest.TestCase):
             ):
                 batch.main()
             self.assertIn("hmdb", batch.DATASET_CONFIGS)
-            self.assertEqual(run.call_count, 15)
+            self.assertEqual(run.call_count, 19)
             for call in run.call_args_list:
                 with patch.object(sys, "argv", call.args[0][1:]):
                     parsed = ab.parse_args()
